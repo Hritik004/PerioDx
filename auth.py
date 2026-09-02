@@ -225,13 +225,13 @@ def register():
 
     # Send OTP email
     msg = Message(
-        subject="OTP for ClassIQ",
-        sender=("ClassIQ Support", current_app.config['MAIL_USERNAME']),
+        subject="OTP for PerioDx",
+        sender=("PerioDx Support", current_app.config['MAIL_USERNAME']),
         recipients=[email]
     )
 
     msg.body = (
-        f"{otp} is your OTP for ClassIQ account creation.\n\n"
+        f"{otp} is your OTP for PerioDX account creation.\n\n"
         "Do not share this OTP with anyone."
     )
 

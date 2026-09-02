@@ -545,9 +545,62 @@ class ToothMapRow(Flowable):
             x += self.box_w + self.gap
 
 
+from reportlab.pdfgen import canvas as pdf_canvas  # If not already imported this way, or just use reportlab.lib.units etc.
 
+def draw_watermark(canvas, doc):
+    canvas.saveState()
 
+    page_width, page_height = doc.pagesize
 
+    # Move to center and rotate
+    canvas.translate(page_width / 2.0, page_height / 2.0)
+    canvas.rotate(45)
+
+    text = "PerioDx"
+    font_size = 75
+    logo_size = 85
+    gap = 20
+
+    canvas.setFont("Helvetica-Bold", font_size)
+    text_width = canvas.stringWidth(text, "Helvetica-Bold", font_size)
+
+    has_logo = os.path.exists(LOGO_PATH)
+    total_width = (logo_size + gap + text_width) if has_logo else text_width
+    start_x = -total_width / 2.0
+
+    # Set the watermark color FIRST
+    canvas.setFillColor(colors.HexColor("#6b6885"))
+
+    # Then set VERY LOW opacity
+    try:
+        canvas.setFillAlpha(0.12)   # 2.5% opacity
+    except AttributeError:
+        pass
+
+    if has_logo:
+        canvas.drawImage(
+            LOGO_PATH,
+            start_x,
+            -logo_size / 2.0,
+            width=logo_size,
+            height=logo_size,
+            mask='auto',
+            preserveAspectRatio=True
+        )
+
+        canvas.drawString(
+            start_x + logo_size + gap,
+            -font_size / 3.0,
+            text
+        )
+    else:
+        canvas.drawString(
+            start_x,
+            -font_size / 3.0,
+            text
+        )
+
+    canvas.restoreState()
 
 
 
@@ -573,13 +626,19 @@ def build_report_pdf(report, patient, teeth: dict, generated_by=None) -> BytesIO
     )
 
     styles = getSampleStyleSheet()
+    # Ensure title and sub headers are centered
     title_style = ParagraphStyle(
-        "PerioTitle", parent=styles["Title"], fontSize=20, spaceAfter=2,
-        textColor=colors.HexColor("#211f36"),
+        "PerioTitle", parent=styles["Title"], fontSize=20, spaceAfter=6,
+        textColor=colors.HexColor("#211f36"), alignment=TA_CENTER
     )
+    # We create a specific header sub-style so we don't accidentally center
+    # the footer text at the bottom of the page that also uses sub_style
     sub_style = ParagraphStyle(
         "PerioSub", parent=styles["Normal"], fontSize=10,
-        textColor=colors.HexColor("#6b6885"), spaceAfter=14,
+        textColor=colors.HexColor("#6b6885"), spaceAfter=14
+    )
+    header_sub_style = ParagraphStyle(
+        "PerioHeaderSub", parent=sub_style, alignment=TA_CENTER
     )
     h2_style = ParagraphStyle(
         "PerioH2", parent=styles["Heading2"], fontSize=13, spaceBefore=14,
@@ -600,34 +659,38 @@ def build_report_pdf(report, patient, teeth: dict, generated_by=None) -> BytesIO
 
 
     # ---- Header (logo + title) --------------------------------------------
-    header_text = [
+    header_text_flowables = [
         Paragraph("PerioDx Diagnostic Report", title_style),
         Paragraph(
             f"Report #{report.id} &nbsp;&middot;&nbsp; "
             f"Generated {report.report_date.strftime('%d %b %Y, %H:%M')}",
-            sub_style
-        ),
+            header_sub_style
+        )
     ]
 
     if os.path.exists(LOGO_PATH):
-        logo = Image(LOGO_PATH, width=46, height=46)
+        logo = Image(LOGO_PATH, width=50, height=50)
+        logo.hAlign = 'LEFT'
+
+        # 3-column layout keeps the text perfectly centered on the page
+        # while placing the logo on the far left.
+        side_width = 60
+        center_width = doc.width - (side_width * 2)
+
         header_table = Table(
-            [[logo, header_text]],
-            colWidths=[56, doc.width - 56],
+            [[logo, header_text_flowables, ""]],
+            colWidths=[side_width, center_width, side_width]
         )
         header_table.setStyle(TableStyle([
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("LEFTPADDING", (0, 0), (0, 0), 0),
-            ("RIGHTPADDING", (0, 0), (0, 0), 10),
-            ("LEFTPADDING", (1, 0), (1, 0), 0),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
             ("TOPPADDING", (0, 0), (-1, -1), 0),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
         ]))
         story.append(header_table)
     else:
-        # Falls back to the old text-only header if the logo file is missing,
-        # so a bad path never breaks report generation.
-        story.extend(header_text)
+        story.extend(header_text_flowables)
 
     story.append(Spacer(1, 6))
     story.append(HRFlowable(width="100%", color=colors.HexColor("#e5e3f0"), thickness=1))
@@ -787,6 +850,10 @@ def build_report_pdf(report, patient, teeth: dict, generated_by=None) -> BytesIO
         sub_style
     ))
 
-    doc.build(story)
+    doc.build(
+        story,
+        onFirstPage=draw_watermark,
+        onLaterPages=draw_watermark
+    )
     buffer.seek(0)
     return buffer
