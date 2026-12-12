@@ -398,11 +398,36 @@
   }
   .report-modal-body img{display:block;width:100%;max-height:min(62vh,620px);object-fit:contain;margin:0 auto;transition:max-height .22s ease;}
 
+
+
+
+
   /* ---------------- per-tooth map ---------------- */
   .tooth-map-section{padding:8px 26px 26px;border-top:1px solid var(--hair);margin-top:14px;}
   .tm-header{
     display:flex;align-items:center;gap:10px;margin:18px 0 16px;
   }
+
+    .diag-summary-section{
+      margin:18px 26px 0;
+      padding:16px 18px;
+      border-radius:14px;
+      background:var(--field-bg);
+      border:1px solid var(--hair);
+    }
+    .ds-row{display:flex;gap:24px;flex-wrap:wrap;margin-bottom:12px;}
+    .ds-item{display:flex;flex-direction:column;gap:4px;}
+    .ds-label{font-family:var(--font-mono);font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:0.08em;}
+    .ds-value{font-size:15px;font-weight:600;}
+    .ds-next{margin-bottom:10px;}
+    .ds-next ul{margin:8px 0 0 18px;padding:0;font-size:12.5px;color:var(--ink);line-height:1.6;}
+    .ds-next li{margin-bottom:4px;}
+    .ds-disclaimer{font-size:11px;color:var(--muted);line-height:1.5;border-top:1px solid var(--hair);padding-top:10px;margin-top:6px;}
+
+    @media (max-width:900px){
+      .diag-summary-section{margin:14px 18px 0;padding:14px 16px;}
+    }
+
   .tm-header::after{content:'';flex-grow:1;height:1px;background:var(--hair);}
   .tm-title{
     font-family:var(--font-mono);font-size:11px;font-weight:600;color:var(--violet-3);
@@ -990,6 +1015,31 @@
         </div>
       </div>
 
+      <div class="diag-summary-section" id="diagSummarySection">
+          <div class="ds-row">
+            <div class="ds-item">
+              <span class="ds-label">Bone loss detected</span>
+              <span class="ds-value" id="dsBoneLoss">—</span>
+            </div>
+            <div class="ds-item">
+              <span class="ds-label">Estimated stage</span>
+              <span class="ds-value" id="dsStage">—</span>
+            </div>
+          </div>
+          <div class="ds-next">
+            <span class="ds-label">Suggested next clinical steps</span>
+            <ul id="dsNextSteps"></ul>
+          </div>
+          <div class="ds-disclaimer">
+            Automated screening estimate from radiograph analysis only — not a clinical diagnosis.
+            This staging excludes clinical attachment loss (CAL) and complexity factors (probing depth,
+            furcation involvement, bite collapse), which require an in-person periodontal exam.
+          </div>
+      </div>
+
+
+
+
       <div class="tooth-map-section" id="toothMapSection">
         <div class="tm-header"><span class="tm-title">Per-tooth map</span></div>
 
@@ -1274,11 +1324,110 @@
   const tmLowerRow = document.getElementById('tmLowerRow');
   const tmHint = document.getElementById('tmHint');
 
+
+  const STAGE_COLORS = {
+  'Stage I': '#00a67e',
+  'Stage II': '#c9880a',
+  'Stage III': '#c65a34',
+  'Stage IV': '#b03030',
+  'Not Classified': '#6b6885'
+};
+
+const STAGE_NEXT_STEPS = {
+  'Not Classified': [
+    'No significant radiographic bone loss detected — routine periodontal checkup recommended.',
+    'Continue standard oral hygiene review at the next visit.'
+  ],
+  'Stage I': [
+    'Clinical periodontal exam to confirm clinical attachment loss (CAL) and probing depths.',
+    'Reinforce oral hygiene and schedule a follow-up scaling/cleaning.'
+  ],
+  'Stage II': [
+    'Full periodontal charting: probing depths and CAL at all sites.',
+    'Scaling and root planing (non-surgical therapy) as indicated.',
+    'Re-evaluate in 4–6 weeks after initial therapy.'
+  ],
+  'Stage III': [
+    'Comprehensive periodontal exam: probing depths, CAL, furcation involvement, vertical bone defects.',
+    'Assess remaining tooth count and occlusal stability (bite collapse / drifting).',
+    'Consider referral to a periodontist for advanced non-surgical or surgical therapy.'
+  ],
+  'Stage IV': [
+    'Full periodontal and occlusal workup — probing depths ≥6mm, furcation grade, tooth mobility, bite collapse.',
+    'Referral to a periodontist strongly recommended for advanced/surgical management.',
+    'Evaluate tooth-loss pattern for possible prosthetic/restorative planning.'
+  ]
+};
+
+// Mirrors compute_periodontitis_stage() in dental_logic.py — same thresholds
+// (5/15/33%) and same third-molar exclusion (index 0 and 15 in each 16-slot
+// jaw array are always the wisdom teeth, per FDI_UPPER_ORDER/FDI_LOWER_ORDER).
+// This is a pre-save estimate only: it has no clinician-entered complexity
+// factors, so it can never escalate Stage III -> Stage IV the way a saved
+// report can.
+function computeStageEstimate(teeth){
+  if (!teeth || !teeth.upper || !teeth.lower) return null;
+
+  let maxPct = null;
+  let missingCount = 0;
+
+  ['upper', 'lower'].forEach(jaw => {
+    (teeth[jaw] || []).forEach((t, i) => {
+      const isThirdMolar = (i === 0 || i === 15);
+      if (t.status === 'missing') {
+        if (!isThirdMolar) missingCount++;
+        return;
+      }
+      const pct = t.bone_loss_pct;
+      if (pct === null || pct === undefined) return;
+      if (maxPct === null || pct > maxPct) maxPct = pct;
+    });
+  });
+
+  let stage;
+  if (maxPct === null || maxPct < 5) stage = 'Not Classified';
+  else if (maxPct < 15) stage = 'Stage I';
+  else if (maxPct < 33) stage = 'Stage II';
+  else stage = missingCount >= 5 ? 'Stage IV' : 'Stage III';
+
+  return { stage, maxPct, missingCount };
+}
+
+function renderDiagSummary(teeth){
+  const boneLossEl = document.getElementById('dsBoneLoss');
+  const stageEl = document.getElementById('dsStage');
+  const nextStepsEl = document.getElementById('dsNextSteps');
+
+  const est = computeStageEstimate(teeth);
+  if (!est) {
+    boneLossEl.textContent = 'Unavailable';
+    boneLossEl.style.color = '';
+    stageEl.textContent = 'Unavailable';
+    stageEl.style.color = '';
+    nextStepsEl.innerHTML = '<li>Per-tooth data not available for this scan.</li>';
+    return;
+  }
+
+  const detected = est.maxPct !== null && est.maxPct >= 5;
+  boneLossEl.textContent = detected ? `Yes (max ${est.maxPct}%)` : 'No significant bone loss';
+  boneLossEl.style.color = detected ? 'var(--rose)' : 'var(--mint)';
+
+  stageEl.textContent = est.stage;
+  stageEl.style.color = STAGE_COLORS[est.stage] || '';
+
+  nextStepsEl.innerHTML = (STAGE_NEXT_STEPS[est.stage] || [])
+    .map(s => `<li>${s}</li>`)
+    .join('');
+}
+
+
+
   function openReportModal(images, teeth){
     lastReportImages = images;
     lastReportTeeth = teeth || null;
     document.querySelectorAll('.report-tab').forEach(t => t.classList.toggle('active', t.dataset.img === 'combined'));
     reportModalImg.src = (images && images.combined) || '';
+    renderDiagSummary(lastReportTeeth);
     renderToothMap(lastReportTeeth);
     reportModalOverlay.classList.remove('fullscreen');
     reportFullscreenBtn.setAttribute('aria-label', 'Enter fullscreen');
