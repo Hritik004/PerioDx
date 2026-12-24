@@ -1,5 +1,5 @@
 from flask import Flask, session, request, jsonify, send_file
-from flask import render_template, redirect, url_for
+from flask import abort, render_template, render_template_string, redirect, url_for
 import os
 import uuid
 import requests
@@ -63,6 +63,47 @@ mail.init_app(app)
 # url_for('login_student') in this file is now url_for('auth.login_student')
 # because those routes live on this blueprint.
 app.register_blueprint(auth_bp)
+
+
+# ---------------- Owner switch for the AI assistant ----------------
+# While this file exists, nobody can use the SLM (so no GPU quota is spent).
+SLM_OFF_FILE = os.path.join(config.BASE_DIR, 'slm_off.flag')
+
+
+def is_admin():
+    admin = os.getenv('ADMIN_EMAIL', '').strip().lower()
+    user = User.query.get(session['user_id']) if 'user_id' in session else None
+    return bool(admin and user and user.email.lower() == admin)
+
+
+@app.route('/admin/slm', methods=['GET', 'POST'])
+def admin_slm():
+    if not is_admin():
+        abort(404)
+
+    if request.method == 'POST':
+        if request.form.get('csrf') != session.get('csrf'):
+            abort(400)
+        if request.form.get('enabled') == '1':
+            if os.path.exists(SLM_OFF_FILE):
+                os.remove(SLM_OFF_FILE)
+        else:
+            open(SLM_OFF_FILE, 'w').close()
+        return redirect(url_for('admin_slm'))
+
+    session.setdefault('csrf', uuid.uuid4().hex)
+    return render_template_string('''
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <body style="font-family:system-ui;text-align:center;padding:48px 16px">
+          <h2>AI assistant is {{ 'ON' if enabled else 'OFF' }}</h2>
+          <form method="post">
+            <input type="hidden" name="csrf" value="{{ session['csrf'] }}">
+            <input type="hidden" name="enabled" value="{{ '0' if enabled else '1' }}">
+            <button style="font-size:18px;padding:12px 28px">
+              Turn {{ 'OFF' if enabled else 'ON' }} for everyone
+            </button>
+          </form>
+        </body>''', enabled=not os.path.exists(SLM_OFF_FILE))
 
 
 @app.route('/dashboard')
@@ -753,6 +794,9 @@ def ask_perio_ai():
     """
     if 'user_id' not in session:
         return jsonify({"success": False, "error": "Not authenticated"}), 401
+
+    if os.path.exists(SLM_OFF_FILE):
+        return jsonify({"success": False, "error": "The AI assistant is currently turned off."}), 503
 
     data = request.get_json(silent=True) or {}
 
