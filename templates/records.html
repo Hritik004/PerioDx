@@ -397,6 +397,8 @@
       </div>
     </section>
 
+    {% include 'progress_panel.html' %}
+
     <!-- ===== PANEL 3: report detail / tooth map ===== -->
     <section class="panel" id="panelDetail">
       <div class="back-row">
@@ -762,6 +764,13 @@
         reportsEmpty.style.display = 'block';
         return;
       }
+
+      const sumBtn = el('button', 'pg-btn', 'View progress summary');
+      sumBtn.type = 'button';
+      sumBtn.disabled = data.reports.length < 2;
+      if (sumBtn.disabled) sumBtn.title = 'Needs at least two saved reports';
+      sumBtn.addEventListener('click', () => openProgress(patientId));
+      reportsPatientHead.appendChild(sumBtn);
 
       data.reports.forEach(r => {
         const card = el('div', 'report-card');

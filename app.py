@@ -6,7 +6,7 @@ import json
 import requests
 from datetime import datetime
 from sqlalchemy.exc import OperationalError
-
+import time
 import config
 from db import db, User, Patient, Report, ToothMeasurement
 from auth import auth_bp, mail
@@ -26,9 +26,22 @@ from dental_logic import (
     build_report_pdf,
 )
 
+from client_for_pythonanywhere import run_predict, run_chat
+import tempfile
+
 
 REPORTS_DIR = config.REPORTS_DIR
 os.makedirs(REPORTS_DIR, exist_ok=True)
+def cleanup_old_reports(max_age_seconds=600):   # 10 minutes
+    for name in os.listdir(REPORTS_DIR):
+        path = os.path.join(REPORTS_DIR, name)
+        try:
+            if name.endswith('.json') and time.time() - os.path.getmtime(path) > max_age_seconds:
+                os.remove(path)
+        except OSError:
+            pass  # already deleted
+
+
 
 COLAB_SERVER_URL = config.COLAB_SERVER_URL
 
@@ -119,28 +132,16 @@ def api_diagnose():
     if uploaded_file.filename == '':
         return jsonify({"success": False, "message": "Empty filename"}), 400
 
+    cleanup_old_reports()
     try:
-        files = {
-            'image': (
-                uploaded_file.filename,
-                uploaded_file.stream,
-                uploaded_file.mimetype or 'application/octet-stream'
-            )
-        }
-
-        # ngrok free-tier domains show an interstitial warning page to any
-        # request that doesn't send this header — without it, requests.post
-        # would get back HTML instead of your JSON.
-        headers = {"ngrok-skip-browser-warning": "true"}
-
-        colab_response = requests.post(
-            f"{COLAB_SERVER_URL}/predict",
-            files=files,
-            headers=headers,
-            timeout=90
-        )
-        colab_response.raise_for_status()
-        result = colab_response.json()
+        ext = os.path.splitext(uploaded_file.filename)[1] or '.png'
+        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            uploaded_file.save(tmp_path)
+            result = run_predict(tmp_path)
+        finally:
+            os.remove(tmp_path)
 
         if not result.get('success'):
             return jsonify({
@@ -612,6 +613,44 @@ def api_patient_reports(patient_id):
     }), 200
 
 
+@app.route('/api/patients/<int:patient_id>/progress', methods=['GET'])
+def api_patient_progress(patient_id):
+    """Per-tooth history across THIS USER'S reports for one patient, oldest first."""
+    if 'user_id' not in session:
+        return jsonify({"success": False, "message": "Not authenticated"}), 401
+
+    reports = (
+        Report.query
+        .filter_by(patient_id=patient_id, created_by_user_id=session['user_id'])
+        .order_by(Report.report_date.asc(), Report.id.asc())
+        .all()
+    )
+    if not reports:
+        return jsonify({"success": False, "message": f"No patient found with ID {patient_id}."}), 404
+
+    teeth = {n: [] for n in list(FDI_UPPER_ORDER) + list(FDI_LOWER_ORDER)}
+    for report in reports:
+        by_tooth = {m.tooth_number: m for m in report.tooth_measurements}
+        for number, series in teeth.items():
+            m = by_tooth.get(number)
+            pct = None
+            if m is not None:
+                pct, _ = compute_tooth_bone_loss(m.cej_ac_distance_px, m.tooth_length_px)
+            series.append({
+                "found": m is not None,
+                "pct": float(pct) if pct is not None else None
+            })
+
+    return jsonify({
+        "success": True,
+        "visits": [{"id": r.id, "date": r.report_date.isoformat(),
+                    "stage": r.periodontitis_stage} for r in reports],
+        "upper": list(FDI_UPPER_ORDER),
+        "lower": list(FDI_LOWER_ORDER),
+        "teeth": teeth
+    }), 200
+
+
 @app.route('/api/reports/<int:report_id>', methods=['GET'])
 def api_report_detail(report_id):
     """
@@ -861,25 +900,15 @@ def ask_perio_ai():
                 )
             }
 
-    headers = {"ngrok-skip-browser-warning": "true"}
-
     try:
-        slm_response = requests.post(
-            f"{SLM_SERVER_URL}/api/chat",
-            json=payload,
-            headers=headers,
-            timeout=120
+        result = run_chat(
+            payload["prompt"],
+            payload["history"],
+            payload.get("report")
         )
-        slm_response.raise_for_status()
-        result = slm_response.json()
-    except requests.exceptions.Timeout:
-        return jsonify({"success": False, "error": "The AI assistant took too long to respond."}), 504
-    except requests.exceptions.ConnectionError:
-        return jsonify({"success": False, "error": "Could not reach the AI assistant server."}), 502
-    except requests.exceptions.RequestException as e:
-        return jsonify({"success": False, "error": f"AI assistant error: {str(e)}"}), 502
-    except ValueError:
-        return jsonify({"success": False, "error": "AI assistant returned an invalid response."}), 502
+    except Exception as e:
+        print(f"ASK PERIO AI FAILED: {e}")
+        return jsonify({"success": False, "error": f"AI assistant error: {e}"}), 502
 
     if not result.get('success'):
         return jsonify({"success": False, "error": result.get('error', 'AI assistant returned an error')}), 502

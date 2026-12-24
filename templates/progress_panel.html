@@ -1,0 +1,114 @@
+<style>
+  .pg-btn{border:0;border-radius:100px;padding:10px 18px;margin-top:14px;font:600 13px var(--font-body);color:#fff;background:linear-gradient(135deg,var(--violet-1),var(--violet-3));cursor:pointer}
+  .pg-btn:disabled{opacity:.45;cursor:not-allowed}
+  .pg-card{background:var(--card);border:1px solid var(--hair);border-radius:18px;padding:18px;margin-bottom:16px;color:var(--ink)}
+  .pg-card h3{font:600 17px var(--font-display);margin:0 0 8px}
+  .pg-card p,.pg-note{font-size:13.5px;line-height:1.6;margin:4px 0}
+  .pg-note{color:var(--muted);font-size:12px}
+  .pg-card svg{width:100%;height:auto;display:block}
+  .pg-jaw{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;margin-bottom:8px}
+  .pg-tooth{background:var(--field-bg);border:1px solid var(--hair);border-top:4px solid var(--c);border-radius:8px;padding:5px;color:var(--ink);font:600 11px var(--font-mono);cursor:pointer;text-align:left}
+  .pg-tooth.on{outline:2px solid var(--violet-1)}
+  @media (max-width:640px){ .pg-jaw{grid-template-columns:repeat(4,minmax(0,1fr))} }
+</style>
+<section class="panel" id="panelProgress">
+  <div class="back-row"><button class="back-btn" type="button" onclick="showPanel('Reports')">← This patient's reports</button></div>
+  <div id="pgBody"></div>
+</section>
+<script>
+const PG_NOISE = 5; // percentage points; smaller changes count as stable
+
+function pgTrend(series){
+  const vals = series.filter(s => s.pct !== null);
+  if (series.some(s => s.found) && !series[series.length-1].found)
+    return {key:'gone', label:'Not detected in latest scan', c:'var(--ink)'};
+  if (vals.length < 2) return {key:'na', label:'Not enough measurements', c:'var(--hair)'};
+  const d = +(vals[vals.length-1].pct - vals[0].pct).toFixed(1);
+  if (d >= PG_NOISE) return {key:'worse', d, label:'Worsening', c:'var(--tooth-severe)'};
+  if (d <= -PG_NOISE) return {key:'better', d, label:'Lower reading', c:'var(--mint)'};
+  return {key:'stable', d, label:'Stable', c:'var(--violet-2)'};
+}
+
+// values: one per visit, null = no measurement (leaves a gap)
+function pgChart(values, labels, w, h, max, full){
+  const pad = full ? 34 : 4, bottom = full ? 42 : 4;
+  const x = i => pad + i * (w - 2*pad) / Math.max(values.length-1, 1);
+  const y = v => (h-bottom) - Math.min(v,max) / max * (h-bottom-(full?18:4));
+  let out = '', path = '', pen = 'M';
+  values.forEach((v,i) => {
+    if (full) out += `<text x="${x(i)}" y="${h-22}" text-anchor="middle" font-size="11" fill="var(--muted)">${labels[i][0]}</text>
+      <text x="${x(i)}" y="${h-7}" text-anchor="middle" font-size="10" fill="var(--muted)">${labels[i][1]}</text>`;
+    if (v === null){ pen = 'M'; return; }
+    path += `${pen}${x(i)},${y(v)} `; pen = 'L';
+    out += `<circle cx="${x(i)}" cy="${y(v)}" r="${full?4:2}" fill="currentColor"/>`;
+    if (full) out += `<text x="${x(i)}" y="${y(v)-9}" text-anchor="middle" font-size="12" fill="var(--ink)">${v}%</text>`;
+  });
+  return `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Bone loss over visits"><path d="${path}" fill="none" stroke="currentColor" stroke-width="2"/>${out}</svg>`;
+}
+
+async function openProgress(patientId){
+  showPanel('Progress');
+  const body = document.getElementById('pgBody');
+  body.textContent = 'Analysing all reports…';
+  try {
+    const res = await fetch(`/api/patients/${patientId}/progress`);
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.message || 'Request failed');
+    pgRender(body, data);
+  } catch (err) { body.textContent = 'Could not load the summary: ' + err.message; }
+}
+
+function pgRender(body, data){
+  const visits = data.visits, teeth = data.teeth;
+  const labels = visits.map(v => [new Date(v.date).toLocaleDateString(undefined,{day:'numeric',month:'short',year:'2-digit'}), v.stage]);
+  const trends = {};
+  Object.keys(teeth).forEach(n => trends[n] = pgTrend(teeth[n]));
+  const list = k => Object.keys(teeth).filter(n => trends[n].key === k && teeth[n].some(s => s.found));
+
+  // Average only teeth measured at EVERY visit, so visits are comparable
+  const common = Object.keys(teeth).filter(n => teeth[n].every(s => s.pct !== null));
+  const means = visits.map((_,i) => common.length ? +(common.reduce((a,n) => a + teeth[n][i].pct, 0) / common.length).toFixed(1) : null);
+  const max = Math.max(40, ...Object.values(teeth).flat().map(s => s.pct || 0)) * 1.1;
+
+  const worse = list('worse').sort((a,b) => trends[b].d - trends[a].d);
+  const lines = [
+    common.length ? `Average bone loss across ${common.length} teeth measured at every visit went from <b>${means[0]}%</b> to <b>${means[means.length-1]}%</b>.` : 'No tooth was measured at every visit, so no overall average is shown.',
+    `Stage went from <b>${visits[0].stage}</b> to <b>${visits[visits.length-1].stage}</b>.`,
+    worse.length ? `<b>Worsening:</b> ${worse.map(n => `#${n} (+${trends[n].d})`).join(', ')}.` : `No tooth rose by ${PG_NOISE} points or more.`,
+    `${list('stable').length} stable, ${list('better').length} with a lower reading, ${list('na').length} with too little data.`
+  ];
+  if (list('gone').length) lines.push(`<b>Not detected in the latest scan:</b> ${list('gone').map(n => '#'+n).join(', ')}. Check whether these were lost or missed by the model.`);
+
+  body.innerHTML = `
+    <div class="pg-card"><h3>Summary of ${visits.length} reports</h3>${lines.map(l => `<p>${l}</p>`).join('')}
+      <p class="pg-note">Automated comparison of model estimates, not a diagnosis. Differences in X-ray positioning can change readings.</p></div>
+    <div class="pg-card" style="color:var(--violet-1)"><h3>Average bone loss over time</h3>${pgChart(means, labels, 600, 220, max, true)}</div>
+    <div class="pg-card"><h3>Each tooth over time</h3>
+      <p class="pg-note">Red: worsening. Purple: stable. Green: lower reading. Dark: not detected now. Grey: not enough data. Select a tooth to enlarge it.</p>
+      <div id="pgTeeth"></div></div>
+    <div class="pg-card" id="pgDetail" hidden></div>`;
+
+  const nums = Object.keys(data.teeth);
+  const order = [...data.upper, ...data.lower];
+  let jaw;
+  order.forEach((n,i) => {
+    if (i % 8 === 0){ jaw = el('div','pg-jaw'); document.getElementById('pgTeeth').appendChild(jaw); }
+    const t = trends[n], values = teeth[n].map(s => s.pct);
+    const b = el('button','pg-tooth'); b.type = 'button';
+    b.style.setProperty('--c', t.c);
+    b.title = `#${n}: ${t.label}`;
+    const last = values[values.length-1];
+    b.innerHTML = `${n} · ${last === null ? '—' : last + '%'}${pgChart(values, labels, 80, 34, max, false)}`;
+    b.onclick = () => {
+      document.querySelectorAll('.pg-tooth').forEach(e => e.classList.remove('on'));
+      b.classList.add('on');
+      const d = document.getElementById('pgDetail');
+      d.hidden = false;
+      d.style.color = t.key === 'na' ? 'var(--muted)' : t.c;
+      d.innerHTML = `<h3>Tooth ${n}: ${t.label}${t.d === undefined ? '' : ` (${t.d > 0 ? '+' : ''}${t.d} points)`}</h3>${pgChart(values, labels, 600, 220, max, true)}`;
+      d.scrollIntoView({behavior:'smooth', block:'nearest'});
+    };
+    jaw.appendChild(b);
+  });
+}
+</script>
