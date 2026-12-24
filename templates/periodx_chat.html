@@ -651,6 +651,7 @@
   </div>
 </div>
 
+<script src="{{ url_for('static', filename='report_cache.js') }}"></script>
 <script>
   let conversationHistory = [];
   let recognizing = false;
@@ -830,21 +831,40 @@
   /* ---------- Report JSON modal ----------
      Clicking the banner fetches the exact distilled per-tooth JSON that
      /ask_perio_ai sends to the SLM for the active report (see
-     /api/slm-report-json/<report_id> in app.py) — not the raw
-     report_cache blob, which also carries the four base64 report images.
+     /api/slm-report-json in app.py) — numbers only, no images.
   */
+  // Pick up a save made on the dashboard while this chat was open.
+  function syncSavedReport() {
+    try {
+      const h = JSON.parse(sessionStorage.getItem("periodx_active_report"));
+      if (h && activeReportId && h.report_id === activeReportId && h.saved_report_id) {
+        activeSavedReportId = h.saved_report_id;
+      }
+    } catch (err) {}
+  }
+
+  // Signed token for the unsaved report; "expired" makes the server say so.
+  async function reportToken() {
+    if (!activeReportId || activeSavedReportId) return undefined;
+    const r = await ReportCache.load().catch(() => null);
+    return r && r.report_id === activeReportId ? r.token : "expired";
+  }
+
   async function openReportJsonModal() {
+    syncSavedReport();
     if (!activeReportId && !activeSavedReportId) return;
 
     jsonModalPre.textContent = "Loading…";
     jsonModalOverlay.classList.add("show");
 
     try {
-      const endpoint = activeSavedReportId
-       ? `/api/slm-saved-report-json/${encodeURIComponent(activeSavedReportId)}`
-       : `/api/slm-report-json/${encodeURIComponent(activeReportId)}`;
-
-      const res = await fetch(endpoint);
+      const res = activeSavedReportId
+        ? await fetch(`/api/slm-saved-report-json/${encodeURIComponent(activeSavedReportId)}`)
+        : await fetch("/api/slm-report-json", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: await reportToken() })
+          });
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.error || "Could not load report JSON.");
@@ -976,13 +996,14 @@
     const typingId = showTyping();
 
     try {
+      syncSavedReport();
       const response = await fetch("/ask_perio_ai", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           prompt: userText,
           history: conversationHistory,
-          report_id: activeReportId || undefined,
+          token: await reportToken(),
           saved_report_id: activeSavedReportId || undefined
         })
       });

@@ -1237,6 +1237,7 @@
 
 <div class="toast" id="toast"><span class="dotok"></span><span id="toastMsg">Done</span></div>
 
+<script src="{{ url_for('static', filename='report_cache.js') }}"></script>
 <script>
   // ---------------- Theme (light / dark) ----------------
   const THEME_KEY = 'periodx-theme';
@@ -1574,6 +1575,9 @@ function renderDiagSummary(teeth){
   smModeExistingBtn.addEventListener('click', () => smSetMode('existing'));
   smModeNewBtn.addEventListener('click', () => smSetMode('new'));
 
+  let lastReportToken = null;
+  let expiryTimer;
+
   function openSaveModal(){
     if (!lastReportId) { showToast('Run a diagnosis first'); return; }
     smSetMode('existing');
@@ -1606,7 +1610,7 @@ function renderDiagSummary(teeth){
     smMsg.className = 'sm-msg';
 
     const payload = {
-      report_id: lastReportId,
+      token: lastReportToken,
       patient_mode: smPatientMode,
       notes: document.getElementById('smCustomNotes').value.trim(),
       complexity_factors: {
@@ -1658,16 +1662,22 @@ function renderDiagSummary(teeth){
       smMsg.textContent = `Saved — patient #${data.patient_id}, periodontitis stage: ${data.periodontitis_stage}.`;
       smMsg.className = 'sm-msg ok';
 
-      // Once a report is saved, the on-disk cache entry for report_id is
-      // deleted server-side (see /api/save-report), so from here on the
-      // "See report" images can no longer be re-fetched from cache and
-      // the AI assistant / JSON views should read from the saved DB
-      // report instead (saved_report_id), not the old cache report_id.
       lastSavedPatient = {
         patient_id: data.patient_id,
         saved_report_id: data.report_id,
         periodontitis_stage: data.periodontitis_stage
       };
+
+      // Saved in the database, so remove the browser copy.
+      clearTimeout(expiryTimer);
+      ReportCache.remove().catch(console.error);
+      // An already-open chat switches to the saved copy.
+      try {
+        const h = JSON.parse(sessionStorage.getItem('periodx_active_report'));
+        if (h && h.report_id === lastReportId) {
+          sessionStorage.setItem('periodx_active_report', JSON.stringify({ ...h, saved_report_id: data.report_id }));
+        }
+      } catch (e) {}
 
       const statusEl = document.getElementById('saveStatusInline');
       if (statusEl) {
@@ -1738,7 +1748,7 @@ function renderDiagSummary(teeth){
       handoff.patient_id = lastSavedPatient.patient_id;
       handoff.periodontitis_stage = lastSavedPatient.periodontitis_stage;
     } else {
-      handoff.report_id = lastReportId;
+      handoff.report_id = lastReportId; // token stays in ReportCache
     }
 
     try {
@@ -2000,6 +2010,7 @@ function renderDiagSummary(teeth){
       lastReportTeeth = null;
       lastReportId = null;
       lastSavedPatient = null;
+      discardReport();
     };
     reader.readAsDataURL(file);
   }
@@ -2017,6 +2028,7 @@ function renderDiagSummary(teeth){
     lastReportTeeth = null;
     lastReportId = null;
     lastSavedPatient = null;
+      discardReport();
   }
 
   async function runDiagnosticPipeline(){
@@ -2041,10 +2053,51 @@ function renderDiagSummary(teeth){
       stepAnalyze.classList.add('done');
       stepReport.classList.add('done');
 
+      const report = { ...data, savedAt: Date.now() };
+      // A storage failure must not hide a result we already have.
+      await ReportCache.save(report).catch(console.error);
+      showResult(report);
+      showToast('Diagnostic pipeline complete');
+    } catch (err) {
+      stepAnalyze.classList.remove('active');
+      resultsPanel.classList.add('show','error');
+      resultsTitle.textContent = 'Pipeline unavailable';
+      resultsBody.textContent = 'Could not complete diagnosis (' + err.message + ').';
+      showToast('Pipeline request failed');
+    } finally {
+      runPipelineBtn.disabled = false;
+      runPipelineBtn.textContent = 'Run diagnostic pipeline';
+    }
+  }
+
+  function discardReport(){
+    clearTimeout(expiryTimer);
+    lastReportToken = null;
+    ReportCache.remove().catch(console.error);
+  }
+
+  // Used both for a fresh result and for one restored after a refresh.
+  function showResult(data){
+      stepUpload.classList.add('done');
+      stepAnalyze.classList.remove('active');
+      stepAnalyze.classList.add('done');
+      stepReport.classList.add('done');
+
       lastReportImages = data.images;
       lastReportTeeth = data.teeth || null;
       lastReportId = data.report_id || null;
+      lastReportToken = data.token;
       lastSavedPatient = null;
+
+      clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(() => {
+        discardReport();
+        lastReportImages = lastReportTeeth = lastReportId = null;
+        closeReportModal();
+        closeSaveModal();
+        resultsPanel.classList.remove('show');
+        showToast('Unsaved report expired');
+      }, Math.max(0, ReportCache.MAX_AGE - (Date.now() - data.savedAt)));
 
       resultsTitle.textContent = 'Diagnostic result';
       resultsBody.innerHTML = '';
@@ -2100,19 +2153,17 @@ function renderDiagSummary(teeth){
 
       resultsBody.appendChild(btnRow);
 
+      resultsPanel.classList.remove('error');
       resultsPanel.classList.add('show');
-      showToast('Diagnostic pipeline complete');
-    } catch (err) {
-      stepAnalyze.classList.remove('active');
-      resultsPanel.classList.add('show','error');
-      resultsTitle.textContent = 'Pipeline unavailable';
-      resultsBody.textContent = 'Could not complete diagnosis (' + err.message + ').';
-      showToast('Pipeline request failed');
-    } finally {
-      runPipelineBtn.disabled = false;
-      runPipelineBtn.textContent = 'Run diagnostic pipeline';
-    }
   }
+
+  // After a refresh, bring back this tab's unsaved result.
+  ReportCache.load().then(r => {
+    if (!r || lastReportId || selectedFile) return;
+    if (r.user_id !== {{ user.id|tojson }}) return ReportCache.clear();
+    showResult(r);
+    if (!new URLSearchParams(location.search).get('view')) goToView('diagnose');
+  }).catch(console.error);
 
   // Dynamic greeting by time of day
   (function(){

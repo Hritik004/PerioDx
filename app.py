@@ -1,12 +1,11 @@
-from flask import Flask, session, request, jsonify, flash, send_file
-from flask import render_template, redirect, url_for, abort
+from flask import Flask, session, request, jsonify, send_file
+from flask import render_template, redirect, url_for
 import os
 import uuid
-import json
 import requests
 from datetime import datetime
 from sqlalchemy.exc import OperationalError
-import time
+from itsdangerous import URLSafeTimedSerializer, BadData
 import config
 from db import db, User, Patient, Report, ToothMeasurement
 from auth import auth_bp, mail
@@ -21,26 +20,12 @@ from dental_logic import (
     compute_tooth_bone_loss,
     build_tooth_report_json,
     build_tooth_report_json_from_saved,
-    load_cached_report,
     looks_degenerate,
     build_report_pdf,
 )
 
 from client_for_pythonanywhere import run_predict, run_chat
 import tempfile
-
-
-REPORTS_DIR = config.REPORTS_DIR
-os.makedirs(REPORTS_DIR, exist_ok=True)
-def cleanup_old_reports(max_age_seconds=600):   # 10 minutes
-    for name in os.listdir(REPORTS_DIR):
-        path = os.path.join(REPORTS_DIR, name)
-        try:
-            if name.endswith('.json') and time.time() - os.path.getmtime(path) > max_age_seconds:
-                os.remove(path)
-        except OSError:
-            pass  # already deleted
-
 
 
 COLAB_SERVER_URL = config.COLAB_SERVER_URL
@@ -55,6 +40,21 @@ app = Flask(__name__)
 # Pulls in secret key, session lifetime, SQLALCHEMY_*, and MAIL_* settings
 # — see config.py.
 config.apply_to(app)
+
+# Unsaved reports are never stored on this server. The browser keeps them,
+# with a signed token holding the measurements so they can't be altered.
+REPORT_MAX_AGE = 7 * 24 * 60 * 60  # seconds, same as the login; keep equal to report_cache.js
+signer = URLSafeTimedSerializer(app.secret_key, salt="report")
+
+
+def read_token(token):
+    """Return the report inside a valid, unexpired token owned by this user."""
+    try:
+        report = signer.loads(token or "", max_age=REPORT_MAX_AGE)
+    except BadData:  # also covers expiry
+        return None
+    return report if report.get("user_id") == session.get("user_id") else None
+
 
 db.init_app(app)
 mail.init_app(app)
@@ -117,8 +117,7 @@ def dashboard_user():
 def api_diagnose():
     """
     Receives a panoramic X-ray from the dashboard upload widget, forwards it
-    to the Colab notebook's /predict endpoint (exposed via the static ngrok
-    domain), and relays back the 4 generated images (model_a, model_b,
+    to the Hugging Face Space, and relays back the 4 generated images (model_a, model_b,
     model_c, combined) plus the per-tooth bone-loss map as base64 data URIs
     / JSON for the frontend to render.
     """
@@ -132,7 +131,6 @@ def api_diagnose():
     if uploaded_file.filename == '':
         return jsonify({"success": False, "message": "Empty filename"}), 400
 
-    cleanup_old_reports()
     try:
         ext = os.path.splitext(uploaded_file.filename)[1] or '.png'
         with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
@@ -151,38 +149,22 @@ def api_diagnose():
 
         images = result.get('images', {})
         # The model server returns this as {"upper": [...16], "lower": [...16]}
-        # (see build_teeth_map() in colab_server.py). May be absent on older
-        # server versions, so default to None and let the frontend show its
+        # (see build_teeth_map() in the Space). May be absent, so default to None and let the frontend show its
         # "per-tooth data not available" state.
         teeth = result.get('teeth')
         report_id = str(uuid.uuid4())
 
-        # Cache the report on disk (NOT in the session — see REPORTS_DIR
-        # comment in config.py). Only the small report_id is kept in the
-        # session so /see-report can look it back up after a reload.
-        #
-        # This cache entry is temporary: once the clinician saves this
-        # report to a patient record (see /api/save-report below), the
-        # cache file for this report_id is deleted automatically and
-        # everything downstream (report images, the AI assistant, the
-        # JSON viewer) switches over to reading the persisted DB copy
-        # instead.
-        report_record = {
+        token = signer.dumps({
             "id": report_id,
             "user_id": session['user_id'],
-            "created_at": datetime.utcnow().isoformat(),
-            "images": images,
             "teeth": teeth
-        }
-        report_path = os.path.join(REPORTS_DIR, f"{report_id}.json")
-        with open(report_path, 'w') as f:
-            json.dump(report_record, f)
-
-        session['last_report_id'] = report_id
+        })
 
         return jsonify({
             "success": True,
             "report_id": report_id,
+            "token": token,
+            "user_id": session['user_id'],
             "images": images,
             "teeth": teeth
         }), 200
@@ -204,29 +186,6 @@ def api_diagnose():
         }), 502
     except Exception as e:
         return jsonify({"success": False, "message": str(e)}), 500
-
-
-@app.route('/see-report')
-def see_report():
-    """Standalone page to revisit the most recent report (e.g. after a reload)."""
-    if 'user_id' not in session:
-        return redirect(url_for('auth.login_student'))
-
-    report_id = session.get('last_report_id')
-    report_path = os.path.join(REPORTS_DIR, f"{report_id}.json") if report_id else None
-
-    if not report_id or not os.path.exists(report_path):
-        flash("No report available yet. Run a diagnosis first.")
-        return redirect(url_for('dashboard_user'))
-
-    with open(report_path, 'r') as f:
-        report = json.load(f)
-
-    # Make sure users can't view each other's reports by guessing/reusing an id.
-    if report.get('user_id') != session['user_id']:
-        abort(403)
-
-    return render_template('see_report.html', report=report)
 
 
 # ==========================================
@@ -269,7 +228,7 @@ def get_patient(patient_id):
 @app.route('/api/save-report', methods=['POST'])
 def save_report():
     """
-    Persists a cached (in-memory JSON) diagnostic report into the dental
+    Persists an unsaved (browser-held) diagnostic report into the dental
     database: resolves or creates the Patient, calculates a periodontitis
     stage from the per-tooth bone-loss map, then writes one Report row
     (tagged with the saving clinician's user id) and one ToothMeasurement
@@ -277,7 +236,7 @@ def save_report():
 
     Expected JSON body:
       {
-        "report_id": "<uuid from the cached report>",
+        "token": "<signed token from /api/diagnose>",
         "patient_mode": "existing" | "new",
 
         # if patient_mode == "existing":
@@ -311,27 +270,18 @@ def save_report():
     data — nothing has been flushed/committed yet when the very first
     INSERT hits it, so it's safe to roll back and retry once on a fresh
     connection rather than surfacing a hard failure to the clinician.
-
-    CACHE NOTE: once the report is durably committed to the database, the
-    on-disk cache file for report_id is deleted automatically (see the
-    end of the successful branch below) — there's no more need to keep it
-    around, and everything downstream (report images, the AI assistant's
-    per-tooth JSON, the JSON viewer) should read from the saved DB copy
-    (report_row.id / "saved_report_id") from that point on, not the old
-    cache report_id.
     """
     if 'user_id' not in session:
         return jsonify({"success": False, "message": "Not authenticated"}), 401
 
     data = request.get_json(silent=True) or {}
-    report_id = data.get('report_id')
     patient_mode = data.get('patient_mode')
 
-    cached_report = load_cached_report(report_id, session['user_id'], REPORTS_DIR)
+    cached_report = read_token(data.get('token'))
     if not cached_report:
         return jsonify({
             "success": False,
-            "message": "Cached report not found. Please re-run the diagnosis."
+            "message": "This report has expired. Please run the diagnosis again."
         }), 404
 
     teeth = cached_report.get('teeth')
@@ -430,28 +380,6 @@ def save_report():
                     saved_count += 1
 
             db.session.commit()
-
-            # ---- Auto-clear the on-disk cache entry for this report --------
-            # The report now lives durably in the database, so the temporary
-            # cache file is no longer needed. Removing it here (rather than
-            # requiring a manual "clear cache" action) keeps the cache from
-            # accumulating stale/duplicate copies of reports that are
-            # already saved, and it's what pushes /ask_perio_ai and the
-            # JSON viewer over to the saved-report code path (report_id
-            # will no longer resolve via load_cached_report, so callers
-            # must use the new saved_report_id going forward).
-            try:
-                if report_id:
-                    stale_cache_path = os.path.join(REPORTS_DIR, f"{report_id}.json")
-                    if os.path.exists(stale_cache_path):
-                        os.remove(stale_cache_path)
-            except OSError as cache_err:
-                # Never fail the save because cache cleanup failed — the
-                # report is already safely committed at this point.
-                print(f"SAVE REPORT: could not clear cache for {report_id}: {cache_err}")
-
-            if session.get('last_report_id') == report_id:
-                session.pop('last_report_id', None)
 
             return jsonify({
                 "success": True,
@@ -799,46 +727,29 @@ def api_slm_saved_report_json(report_id):
     }), 200
 
 
-@app.route('/api/slm-report-json/<report_id>', methods=['GET'])
-def api_slm_report_json(report_id):
-    """
-    Returns the exact distilled per-tooth JSON that /ask_perio_ai sends to
-    the SLM for this report_id. Backs the "Diagnostic report loaded"
-    banner in periodx_chat.html -- lets a clinician inspect precisely
-    what data the assistant is reasoning from, not the raw report_cache
-    blob (which also carries the four base64 report images).
-
-    NOTE: once a report has been saved, its cache entry no longer exists
-    (see the auto-clear step in /api/save-report) — callers should switch
-    to /api/slm-saved-report-json/<saved_report_id> at that point instead
-    of continuing to call this endpoint with the old cache report_id.
-    """
+@app.route('/api/slm-report-json', methods=['POST'])
+def api_slm_report_json():
+    """The distilled per-tooth JSON the assistant sees for an unsaved report."""
     if 'user_id' not in session:
         return jsonify({"success": False, "error": "Not authenticated"}), 401
 
-    cached_report = load_cached_report(report_id, session['user_id'], REPORTS_DIR)
-    if not cached_report:
-        return jsonify({"success": False, "error": "Report not found."}), 404
+    report = read_token((request.get_json(silent=True) or {}).get('token'))
+    if not report:
+        return jsonify({"success": False, "error": "Report expired or not found."}), 404
 
     return jsonify({
         "success": True,
-        "report_id": report_id,
-        "report": build_tooth_report_json(cached_report)
+        "report_id": report["id"],
+        "report": build_tooth_report_json(report)
     }), 200
 
 
 @app.route('/ask_perio_ai', methods=['POST'])
 def ask_perio_ai():
     """
-    Proxies one chat turn to the PerioDx SLM (/api/chat on the notebook's
-    ngrok tunnel), attaching the distilled per-tooth JSON -- not the raw
-    report_cache blob -- so the model gets just the numbers it needs.
-
-    Once a report has been saved (see /api/save-report), its cache entry
-    is deleted automatically, so the frontend passes saved_report_id
-    instead of report_id from that point on. saved_report_id is checked
-    first below and, when present, is always sourced live from the
-    database rather than the (now-gone) cache file.
+    Sends one chat turn to the SLM on the Hugging Face Space with the
+    distilled per-tooth JSON: from the database for a saved report
+    (saved_report_id), otherwise from the signed token of an unsaved one.
     """
     if 'user_id' not in session:
         return jsonify({"success": False, "error": "Not authenticated"}), 401
@@ -846,7 +757,7 @@ def ask_perio_ai():
     data = request.get_json(silent=True) or {}
 
     user_prompt = (data.get('prompt') or '').strip()
-    report_id = data.get('report_id')
+    token = data.get('token')
     saved_report_id = data.get('saved_report_id')
 
     if not user_prompt:
@@ -882,23 +793,17 @@ def ask_perio_ai():
                     "periodontitis_stage": report.periodontitis_stage
                 }
 
-    # Otherwise use temporary cached report
-    elif report_id:
-        cached_report = load_cached_report(
-            report_id,
-            session['user_id'],
-            REPORTS_DIR
-        )
+    # Otherwise use the unsaved report held by the browser
+    elif token:
+        report = read_token(token)
+        if not report:
+            return jsonify({"success": False, "error": "This report has expired. Please run the diagnosis again."}), 410
 
-        if cached_report:
-            payload["report"] = build_tooth_report_json(cached_report)
-
-            report_meta = {
-                "report_id": report_id,
-                "periodontitis_stage": (
-                    payload["report"]["periodontitis_stage_estimate"]
-                )
-            }
+        payload["report"] = build_tooth_report_json(report)
+        report_meta = {
+            "report_id": report["id"],
+            "periodontitis_stage": payload["report"]["periodontitis_stage_estimate"]
+        }
 
     try:
         result = run_chat(
